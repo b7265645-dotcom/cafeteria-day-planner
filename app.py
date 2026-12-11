@@ -10,6 +10,7 @@ from config import LABELS, ROOT, SLOT_LABELS
 from conversation import interpret
 from gs25 import DEFAULT_PATH, load_products
 from snacks import recommend_snack
+from weekly import DAYS, plan_week
 
 st.set_page_config(page_title="하루 식단 에이전트", page_icon="🍚")
 st.title("하루 식단 에이전트")
@@ -46,6 +47,7 @@ with st.sidebar:
         st.session_state.pop("plan", None)
         st.session_state.pop("snack", None)
         st.session_state.pop("context", None)
+        st.session_state.pop("weekly_plan", None)
         st.rerun()
 
 
@@ -115,6 +117,22 @@ def explain(plan, snack, context):
     return "\n".join(rows)
 
 
+def weekly_reply(plan, budget, mode):
+    lines = [f"**주간 식단 · {mode}**", "",
+             "현재 학식 후보에서 서로 다른 한 끼 구성을 먼저 늘리고, 선택한 추천 기준을 적용했어.", "",
+             "| 요일 | 아침 | 점심 | 저녁 |", "|---|---|---|---|"]
+    for day, label in enumerate(DAYS):
+        selected = plan["meals"].loc[plan["meals"]["day"].eq(day)]
+        menus = dict(zip(selected["slot"], selected["menu_text"]))
+        cells = [str(menus[slot]).replace("|", "∣").replace("\n", " ") for slot in SLOT_LABELS]
+        lines.append("| " + " | ".join([f"{label}요일", *cells]) + " |")
+    lines.extend(["", f"주간 총비용 **{plan['price_cents'] / 100:,.2f}원** / 예산 **{budget:,}원**",
+                  f"서로 다른 한 끼 구성 **{plan['unique_menus']}개**"])
+    if not plan["optimal"]:
+        lines.append("시간 제한 안에서 찾은 결과야. 예산·영양·반복 조건을 충족해.")
+    return "\n".join(lines)
+
+
 def submit():
     message = st.session_state.request
     if not message:
@@ -130,22 +148,42 @@ def submit():
 def respond(message):
     state = st.session_state
     settings = state.dialog
-    updates, kind, replacing = interpret(message, names, awaiting_budget="budget" not in settings)
+    period = settings.get("period", "day")
+    current_budget_key = "weekly_budget" if period == "week" else "budget"
+    updates, kind, replacing = interpret(
+        message, names, awaiting_budget=current_budget_key not in settings,
+        current_period=period,
+    )
+    period = updates.get("period", period)
+    budget_key = "weekly_budget" if period == "week" else "budget"
     if kind == "reason":
+        if period == "week":
+            plan = state.get("weekly_plan")
+            if plan is None:
+                return "먼저 주간 식단을 추천받으면 결과를 설명할 수 있어."
+            mode = plan["mode"]
+            return (f"직전 주간 추천은 {mode} 기준이야. 날짜별 영양 조건을 적용하고 서로 다른 한 끼 구성을 우선했어. "
+                    f"일주일 예산과 같은 구성의 최대 3일·연속 날짜 금지 조건을 지켰어. "
+                    f"서로 다른 한 끼 구성은 {plan['unique_menus']}개야.")
         return explain(state.get("plan"), state.get("snack"), state.get("context"))
-    settings.update({key: value for key, value in updates.items() if key not in {"mode", "allergies", "excluded"}})
+    if "budget" in updates:
+        settings[budget_key] = updates.pop("budget")
+    settings.update({key: value for key, value in updates.items()
+                     if key not in {"mode", "allergies", "excluded"}})
     if "mode" in updates:
         state.mode = updates["mode"]
     if "allergies" in updates:
         state.allergies = list(dict.fromkeys([*state.allergies, *updates["allergies"]]))
     if "excluded" in updates:
         settings["excluded"] = list(dict.fromkeys([*settings.get("excluded", ()), *updates["excluded"]]))
-    budget = settings.get("budget")
+    budget = settings.get(budget_key)
     protein_target = settings.get("protein_target")
     if settings.get("muscle"):
         protein_target = TARGETS[state.profile][2] + 15
     if kind == "conditions":
-        lines = [f"추천 기준 **{state.mode}**", f"예산 **{budget:,}원**" if budget is not None else "예산을 아직 정하지 않았어."]
+        budget_label = "주간 총예산" if period == "week" else "하루 예산"
+        lines = [f"추천 기준 **{state.mode}**",
+                 f"{budget_label} **{budget:,}원**" if budget is not None else f"{budget_label}을 아직 정하지 않았어."]
         if protein_target:
             lines.append(f"단백질 목표 **{protein_target:g}g**")
         if state.allergies or settings.get("excluded"):
@@ -154,7 +192,23 @@ def respond(message):
             lines.append("가중 부족률 차이가 0.5%p 이내인 후보 중 지방이 적은 쪽을 우선해.")
         return " · ".join(lines)
     if budget is None:
-        return "하루 식비 예산을 어느 정도로 잡을까?"
+        return ("일주일 전체 식비 예산을 어느 정도로 잡을까?" if period == "week"
+                else "하루 식비 예산을 어느 정도로 잡을까?")
+    if period == "week":
+        if replacing or kind == "alternatives":
+            return "주간 식단은 전체를 다시 추천할 수 있어. ‘이번 주 식단 다시 짜줘’라고 입력해 줘."
+        plan = plan_week(
+            meals, state.profile, budget, value=state.mode == "가성비 우선",
+            allergies=state.allergies, excluded=settings.get("excluded", ()),
+            protein_target=protein_target, protein_floor=settings.get("protein_floor"),
+            lean=settings.get("lean", False),
+        )
+        if plan is None:
+            state.pop("weekly_plan", None)
+            return "이 주간 예산과 메뉴 반복 조건을 모두 만족하는 조합이 없어. 예산이나 제외 항목을 다시 알려줘."
+        plan["mode"] = state.mode
+        state.weekly_plan = plan
+        return weekly_reply(plan, budget, state.mode)
     previous = state.get("plan")
     if replacing and previous is None:
         return "먼저 하루 식단을 추천받으면 원하는 끼니만 바꿀 수 있어."
@@ -185,7 +239,7 @@ if "dialog" not in st.session_state:
     st.session_state.messages = []
 
 with st.chat_message("assistant"):
-    st.markdown("오늘 식단을 같이 골라 볼까? **‘오늘 식단 짜줘’**라고 시작해 봐.")
+    st.markdown("**‘오늘 식단 짜줘’** 또는 **‘이번 주 식단 짜줘, 주간 예산 12만 원’**이라고 입력해 봐.")
 for role, message in st.session_state.messages:
     with st.chat_message(role):
         st.markdown(message)

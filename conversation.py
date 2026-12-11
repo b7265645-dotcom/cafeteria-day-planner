@@ -112,8 +112,14 @@ BUDGET_RANGE = re.compile(r"\d[\d,.]*\s*(?:만|천)?\s*(?:원)?\s*(?:~|～|에�
 SLOT_KEYS = {label: slot for slot, label in SLOT_LABELS.items()}
 
 
-def interpret(query, names, *, awaiting_budget=False):
+def interpret(query, names, *, awaiting_budget=False, current_period="day"):
     query = re.sub(r"\s+", " ", query.strip().rstrip(".!?"))
+    period = None
+    if re.search(r"이번\s*주|일\s*주일|주간|7\s*일", query):
+        period = "week"
+    elif re.search(r"오늘|하루\s*(?:식단|예산)|일일", query):
+        period = "day"
+    period_label = "주간" if (period or current_period) == "week" else "하루"
     if query in {"현재 조건", "설정 알려줘", "예산 얼마였지", "내 예산 얼마야"}:
         return {}, "conditions", None
     if re.search(r"추천\s*이유|왜.*(?:추천|식단)|^왜$|영양\s*(?:상세|정보|성분)|충족률", query):
@@ -121,12 +127,12 @@ def interpret(query, names, *, awaiting_budget=False):
     if re.search(r"초과\s*(?:대안|안)|다른\s*대안", query) and not DAY_MONEY.search(query):
         return {}, "alternatives", None
     if BUDGET_RANGE.search(query):
-        raise ValueError("하루 예산으로 적용할 최대 금액을 하나 알려줘. ‘2만 원까지’처럼 말해 줘.")
+        raise ValueError(f"{period_label} 예산으로 적용할 최대 금액을 하나 알려줘.")
 
-    updates = {}
+    updates = {"period": period} if period else {}
     money = list(DAY_MONEY.finditer(query))
     if len(money) > 1:
-        raise ValueError("하루 예산으로 적용할 금액을 하나 알려줘.")
+        raise ValueError(f"{period_label} 예산으로 적용할 금액을 하나 알려줘.")
     if money:
         amount, unit = money[0].group("amount", "unit")
         multiplier = {"만원": 10000, "만": 10000, "천원": 1000, "천": 1000, "원": 1}
@@ -136,7 +142,7 @@ def interpret(query, names, *, awaiting_budget=False):
         amount = Decimal(raw[1].replace(",", "")) if raw and (awaiting_budget or "예산" in query) else None
     if amount is not None:
         if amount != amount.to_integral_value() or not 0 <= amount <= 1_000_000:
-            raise ValueError("하루 예산을 0원부터 100만 원 사이의 정수로 알려줘.")
+            raise ValueError(f"{period_label} 예산을 0원부터 100만 원 사이의 정수로 알려줘.")
         updates["budget"] = int(amount)
     if re.search(r"가성비|최저가", query):
         updates["mode"] = "가성비 우선"
